@@ -12,7 +12,7 @@ POST/PUT/PATCH/DELETE is logged to Workers KV and shown live in a built-in inspe
   syntax-highlighted JSON, full-text filter, keyboard navigation (`j`/`k`/arrows, `Delete`),
   copy-as-cURL / copy-as-JSON
 - **JSON API** for events (see below)
-- **Self-cleaning** — events expire after 90 days (KV TTL); bodies capped at 256 KiB
+- **Events are kept forever** (no TTL); bodies capped at 256 KiB
 - **Optional token auth** for the ingest endpoint
 - No build step, no dependencies at runtime — one Worker file + KV
 

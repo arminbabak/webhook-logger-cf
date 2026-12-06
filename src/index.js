@@ -13,7 +13,8 @@
 
 const MAX_BODY = 256 * 1024;
 const DEFAULT_LIST = 200;
-const EVENT_TTL = 90 * 24 * 3600; // 90 days, keeps free KV from filling up
+// Reserved channel for root-URL ingest; legacy `evt:` keys are migrated into it.
+const DEFAULT_CHANNEL = "default";
 
 export default {
   async fetch(request, env) {
@@ -42,6 +43,9 @@ export default {
       if (request.method === "DELETE" && url.pathname.startsWith("/api/channels/")) {
         return deleteChannel(decodeURIComponent(url.pathname.slice("/api/channels/".length)), env);
       }
+      if (request.method === "POST" && url.pathname === "/api/migrate-legacy") {
+        return migrateLegacy(env);
+      }
       return json({ error: "not found" }, 404);
     }
 
@@ -56,10 +60,12 @@ export default {
     }
 
     // Channel-scoped ingest: /c/<channel-id>/<anything> logs into that channel.
-    let channelId = null;
+    // Root URLs log into the reserved "default" channel.
+    let channelId = DEFAULT_CHANNEL;
     const chanMatch = url.pathname.match(/^\/c\/([a-z0-9]{4,32})(?:\/|$)/i);
     if (chanMatch) {
       channelId = chanMatch[1].toLowerCase();
+      if (channelId === DEFAULT_CHANNEL) return json({ error: "reserved channel id" }, 400);
       const meta = await env.EVENTS.get("channel:" + channelId, "json").catch(() => null);
       if (!meta) return json({ error: "unknown channel", channel: channelId }, 404);
     }
@@ -116,16 +122,28 @@ async function logEvent(request, env, channelId) {
     },
   };
 
-  await env.EVENTS.put(key, JSON.stringify(event), { expirationTtl: EVENT_TTL });
+  await env.EVENTS.put(key, JSON.stringify(event));
   return json({ ok: true, id: key });
+}
+
+function channelPrefix(channel) {
+  // Every channel (incl. reserved "default") has its own key prefix.
+  return "chan:" + channel + ":evt:";
+}
+
+function parseChannelParam(url) {
+  const channel = (url.searchParams.get("channel") || DEFAULT_CHANNEL).toLowerCase();
+  if (channel === DEFAULT_CHANNEL) return DEFAULT_CHANNEL;
+  if (!/^[a-z0-9]{4,32}$/.test(channel)) return null;
+  return channel;
 }
 
 async function listEvents(url, env) {
   const limit = Math.min(parseInt(url.searchParams.get("limit") || DEFAULT_LIST, 10) || DEFAULT_LIST, 1000);
   const q = (url.searchParams.get("q") || "").toLowerCase();
-  const channel = (url.searchParams.get("channel") || "").toLowerCase();
-  if (channel && !/^[a-z0-9]{4,32}$/.test(channel)) return json({ error: "bad channel" }, 400);
-  const prefix = channel ? "chan:" + channel + ":evt:" : "evt:";
+  const channel = parseChannelParam(url);
+  if (channel === null) return json({ error: "bad channel" }, 400);
+  const prefix = channelPrefix(channel);
   let result;
   try {
     result = await env.EVENTS.list({ limit, prefix });
@@ -160,9 +178,9 @@ async function deleteEvent(id, env) {
 }
 
 async function clearEvents(url, env) {
-  const channel = (url.searchParams.get("channel") || "").toLowerCase();
-  const prefix = channel ? "chan:" + channel + ":evt:" : "evt:";
-  const result = await env.EVENTS.list({ limit: 1000, prefix });
+  const channel = parseChannelParam(url);
+  if (channel === null) return json({ error: "bad channel" }, 400);
+  const result = await env.EVENTS.list({ limit: 1000, prefix: channelPrefix(channel) });
   await Promise.all(result.keys.map((k) => env.EVENTS.delete(k.name)));
   return json({ ok: true, deleted: result.keys.length });
 }
@@ -187,7 +205,8 @@ async function listChannels(env) {
   const chans = await Promise.all(
     result.keys.map((k) => env.EVENTS.get(k.name, "json").catch(() => null))
   );
-  return json({ channels: chans.filter(Boolean) });
+  // The reserved default channel always exists and owns root-URL events.
+  return json({ channels: [{ id: DEFAULT_CHANNEL, name: "Default (root URLs)" }].concat(chans.filter(Boolean)) });
 }
 
 async function createChannel(request, env) {
@@ -198,7 +217,8 @@ async function createChannel(request, env) {
   } catch {
     // no/invalid body — fine, channel gets no name
   }
-  const id = newChannelId();
+  let id = newChannelId();
+  while (id === DEFAULT_CHANNEL) id = newChannelId();
   const meta = { id, name, ts: new Date().toISOString() };
   await env.EVENTS.put("channel:" + id, JSON.stringify(meta));
   return json({ ok: true, channel: meta });
@@ -206,10 +226,34 @@ async function createChannel(request, env) {
 
 async function deleteChannel(id, env) {
   if (!/^[a-z0-9]{4,32}$/.test(id)) return json({ error: "bad channel" }, 400);
-  const result = await env.EVENTS.list({ limit: 1000, prefix: "chan:" + id + ":evt:" });
+  if (id === DEFAULT_CHANNEL) return json({ error: "cannot delete the default channel" }, 400);
+  const result = await env.EVENTS.list({ limit: 1000, prefix: channelPrefix(id) });
   await Promise.all(result.keys.map((k) => env.EVENTS.delete(k.name)));
   await env.EVENTS.delete("channel:" + id);
   return json({ ok: true, deleted: result.keys.length });
+}
+
+// One-time (idempotent) migration: move legacy `evt:*` events into the default
+// channel. Rewrites drop the old 90-day TTLs, so migrated events never expire.
+async function migrateLegacy(env) {
+  let moved = 0;
+  let cursor;
+  try {
+    do {
+      const page = await env.EVENTS.list({ limit: 100, prefix: "evt:", cursor });
+      for (const k of page.keys) {
+        const value = await env.EVENTS.get(k.name);
+        if (value === null) continue;
+        await env.EVENTS.put("chan:" + DEFAULT_CHANNEL + ":" + k.name, value);
+        await env.EVENTS.delete(k.name); // only after the rewritten key is safe
+        moved++;
+      }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    return json({ ok: true, moved });
+  } catch (e) {
+    return json({ ok: false, moved, detail: String((e && e.message) || e) }, 500);
+  }
 }
 
 // ---------- helpers ----------
@@ -404,8 +448,8 @@ function page() {
 <div id="toasts"></div>
 
 <script>
-var savedChannel = "";
-try { savedChannel = localStorage.getItem("wi.channel") || ""; } catch (e) {}
+var savedChannel = "default";
+try { savedChannel = localStorage.getItem("wi.channel") || "default"; } catch (e) {}
 var state = { events: [], selectedId: null, q: "", auto: true, timer: null, tab: "body", channel: savedChannel };
 
 function $(id) { return document.getElementById(id); }
@@ -673,7 +717,7 @@ function select(id) {
 
 function load(keepSelection) {
   var prevFirst = state.events.length ? state.events[0].id : null;
-  return fetch("/api/events?limit=200" + (state.channel ? "&channel=" + encodeURIComponent(state.channel) : ""))
+  return fetch("/api/events?limit=200&channel=" + encodeURIComponent(state.channel || "default"))
     .then(function (r) { return r.json(); })
     .then(function (data) {
       if (!data || data.error) {
@@ -715,13 +759,14 @@ function setAuto(on) {
 // ---------- wiring ----------
 
 function updateEndpoint() {
-  var path = state.channel ? "/c/" + state.channel + "/<any-path>" : "/<any-path>";
+  var scoped = state.channel && state.channel !== "default";
+  var path = scoped ? "/c/" + state.channel + "/<any-path>" : "/<any-path>";
   $("endpoint-url").textContent = location.host + path;
-  $("del-channel").style.display = state.channel ? "" : "none";
+  $("del-channel").style.display = scoped ? "" : "none";
 }
 
 function setChannel(id, reload) {
-  state.channel = id || "";
+  state.channel = id || "default";
   try { localStorage.setItem("wi.channel", state.channel); } catch (e) {}
   state.selectedId = null;
   state.lastSig = null;
@@ -734,12 +779,12 @@ function loadChannels() {
     .then(function (r) { return r.json(); })
     .then(function (data) {
       var chans = (data && data.channels) || [];
-      if (state.channel && !chans.some(function (c) { return c.id === state.channel; })) {
-        state.channel = ""; // saved channel was deleted elsewhere
-        try { localStorage.setItem("wi.channel", ""); } catch (e) {}
+      if (state.channel !== "default" && !chans.some(function (c) { return c.id === state.channel; })) {
+        state.channel = "default"; // saved channel was deleted elsewhere
+        try { localStorage.setItem("wi.channel", state.channel); } catch (e) {}
       }
-      $("channel").innerHTML = '<option value="">Default (root URLs)</option>' + chans.map(function (c) {
-        var label = c.name ? c.name + " — " + c.id : c.id;
+      $("channel").innerHTML = chans.map(function (c) {
+        var label = c.id === "default" ? "Default (root URLs)" : (c.name ? c.name + " — " + c.id : c.id);
         return '<option value="' + esc(c.id) + '"' + (c.id === state.channel ? " selected" : "") + ">" + esc(label) + "</option>";
       }).join("");
       updateEndpoint();
@@ -783,7 +828,8 @@ $("del-channel").addEventListener("click", function () {
 });
 
 $("copy-endpoint").addEventListener("click", function () {
-  copy(location.origin + (state.channel ? "/c/" + state.channel + "/webhook" : "/orbit/webhook"));
+  var scoped = state.channel && state.channel !== "default";
+  copy(location.origin + (scoped ? "/c/" + state.channel + "/webhook" : "/orbit/webhook"));
   toast("Webhook URL copied", "success");
 });
 $("search").addEventListener("input", function (e) {
@@ -795,10 +841,10 @@ $("refresh").addEventListener("click", function () {
   load(true).then(function (ok) { if (ok) toast("Refreshed", "success"); tickTimes(); });
 });
 $("clear").addEventListener("click", function () {
-  var where = state.channel ? "channel " + state.channel : "the default channel";
+  var where = state.channel && state.channel !== "default" ? "channel " + state.channel : "the default channel";
   if (!confirm("Delete ALL logged requests in " + where + "?")) return;
-  var qs = state.channel ? "?channel=" + encodeURIComponent(state.channel) : "";
-  fetch("/api/events" + qs, { method: "DELETE" }).then(function () { return load(); })
+  fetch("/api/events?channel=" + encodeURIComponent(state.channel || "default"), { method: "DELETE" })
+    .then(function () { return load(); })
     .then(function () { toast("All requests cleared", "success"); });
 });
 
