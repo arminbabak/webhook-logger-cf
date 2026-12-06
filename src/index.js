@@ -789,13 +789,13 @@ function loadChannels() {
       }).join("");
       updateEndpoint();
     })
-    .catch(function () {});
+    .catch(function () { setTimeout(loadChannels, 5000); }); // retry on flaky network
 }
 
 $("channel").addEventListener("change", function (e) { setChannel(e.target.value, true); });
 
 $("new-channel").addEventListener("click", function () {
-  var name = prompt("Name for the new channel (optional — e.g. \"Stripe\", \"Orbit\"):", "");
+  var name = prompt("Name for the new channel (optional, e.g. Stripe or Orbit):", "");
   if (name === null) return; // cancelled
   fetch("/api/channels", {
     method: "POST",
