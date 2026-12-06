@@ -31,7 +31,16 @@ export default {
         return deleteEvent(decodeURIComponent(url.pathname.slice("/api/events/".length)), env);
       }
       if (request.method === "DELETE" && url.pathname === "/api/events") {
-        return clearEvents(env);
+        return clearEvents(url, env);
+      }
+      if (request.method === "GET" && url.pathname === "/api/channels") {
+        return listChannels(env);
+      }
+      if (request.method === "POST" && url.pathname === "/api/channels") {
+        return createChannel(request, env);
+      }
+      if (request.method === "DELETE" && url.pathname.startsWith("/api/channels/")) {
+        return deleteChannel(decodeURIComponent(url.pathname.slice("/api/channels/".length)), env);
       }
       return json({ error: "not found" }, 404);
     }
@@ -46,18 +55,27 @@ export default {
       return json({ ok: true, ignored: "only POST/PUT/PATCH/DELETE are logged" });
     }
 
+    // Channel-scoped ingest: /c/<channel-id>/<anything> logs into that channel.
+    let channelId = null;
+    const chanMatch = url.pathname.match(/^\/c\/([a-z0-9]{4,32})(?:\/|$)/i);
+    if (chanMatch) {
+      channelId = chanMatch[1].toLowerCase();
+      const meta = await env.EVENTS.get("channel:" + channelId, "json").catch(() => null);
+      if (!meta) return json({ error: "unknown channel", channel: channelId }, 404);
+    }
+
     // Anything else is an incoming webhook: log it.
     if (env.WEBHOOK_TOKEN) {
       const token = url.searchParams.get("token") || request.headers.get("x-webhook-token");
       if (token !== env.WEBHOOK_TOKEN) return json({ error: "unauthorized" }, 401);
     }
-    return logEvent(request, env);
+    return logEvent(request, env, channelId);
   },
 };
 
 // ---------- storage ----------
 
-async function logEvent(request, env) {
+async function logEvent(request, env, channelId) {
   const raw = await request.text();
   const body = raw.length > MAX_BODY ? raw.slice(0, MAX_BODY) : raw;
 
@@ -70,7 +88,10 @@ async function logEvent(request, env) {
 
   const ts = Date.now();
   // Reverse-timestamp key => KV list (lexicographic) returns newest first.
-  const key = `evt:${(9999999999999 - ts).toString().padStart(13, "0")}:${crypto.randomUUID()}`;
+  // Channel events are prefixed `chan:<id>:` so each channel lists independently.
+  const key =
+    (channelId ? `chan:${channelId}:` : "") +
+    `evt:${(9999999999999 - ts).toString().padStart(13, "0")}:${crypto.randomUUID()}`;
 
   const headers = {};
   request.headers.forEach((v, k) => (headers[k] = v));
@@ -102,9 +123,12 @@ async function logEvent(request, env) {
 async function listEvents(url, env) {
   const limit = Math.min(parseInt(url.searchParams.get("limit") || DEFAULT_LIST, 10) || DEFAULT_LIST, 1000);
   const q = (url.searchParams.get("q") || "").toLowerCase();
+  const channel = (url.searchParams.get("channel") || "").toLowerCase();
+  if (channel && !/^[a-z0-9]{4,32}$/.test(channel)) return json({ error: "bad channel" }, 400);
+  const prefix = channel ? "chan:" + channel + ":evt:" : "evt:";
   let result;
   try {
-    result = await env.EVENTS.list({ limit });
+    result = await env.EVENTS.list({ limit, prefix });
   } catch (e) {
     // Free tier allows only 1,000 KV list() calls/day; surface it cleanly.
     return json({ error: "kv list failed", detail: String((e && e.message) || e) }, 500);
@@ -135,9 +159,56 @@ async function deleteEvent(id, env) {
   return json({ ok: true });
 }
 
-async function clearEvents(env) {
-  const result = await env.EVENTS.list({ limit: 1000 });
+async function clearEvents(url, env) {
+  const channel = (url.searchParams.get("channel") || "").toLowerCase();
+  const prefix = channel ? "chan:" + channel + ":evt:" : "evt:";
+  const result = await env.EVENTS.list({ limit: 1000, prefix });
   await Promise.all(result.keys.map((k) => env.EVENTS.delete(k.name)));
+  return json({ ok: true, deleted: result.keys.length });
+}
+
+// ---------- channels (multi-tenant) ----------
+
+function newChannelId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let s = "";
+  for (const b of bytes) s += b.toString(36).padStart(2, "0");
+  return s.replace(/[^a-z0-9]/g, "").slice(0, 10) || "c" + Date.now().toString(36);
+}
+
+async function listChannels(env) {
+  let result;
+  try {
+    result = await env.EVENTS.list({ limit: 100, prefix: "channel:" });
+  } catch (e) {
+    return json({ error: "kv list failed", detail: String((e && e.message) || e) }, 500);
+  }
+  const chans = await Promise.all(
+    result.keys.map((k) => env.EVENTS.get(k.name, "json").catch(() => null))
+  );
+  return json({ channels: chans.filter(Boolean) });
+}
+
+async function createChannel(request, env) {
+  let name = "";
+  try {
+    const b = await request.json();
+    if (b && typeof b.name === "string") name = b.name.trim().slice(0, 64);
+  } catch {
+    // no/invalid body — fine, channel gets no name
+  }
+  const id = newChannelId();
+  const meta = { id, name, ts: new Date().toISOString() };
+  await env.EVENTS.put("channel:" + id, JSON.stringify(meta));
+  return json({ ok: true, channel: meta });
+}
+
+async function deleteChannel(id, env) {
+  if (!/^[a-z0-9]{4,32}$/.test(id)) return json({ error: "bad channel" }, 400);
+  const result = await env.EVENTS.list({ limit: 1000, prefix: "chan:" + id + ":evt:" });
+  await Promise.all(result.keys.map((k) => env.EVENTS.delete(k.name)));
+  await env.EVENTS.delete("channel:" + id);
   return json({ ok: true, deleted: result.keys.length });
 }
 
@@ -194,6 +265,11 @@ function page() {
     color: var(--text); padding: 5px 10px; font: inherit; width: 200px;
   }
   input[type=search]:focus { outline: none; border-color: var(--accent); }
+  select {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 5px 8px; font: inherit; max-width: 180px;
+  }
+  select:focus { outline: none; border-color: var(--accent); }
   button {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit;
@@ -215,7 +291,10 @@ function page() {
     display: flex; flex-direction: column; gap: 3px;
   }
   .req:hover { background: var(--panel2); }
-  .req.selected { background: var(--panel2); box-shadow: inset 3px 0 0 var(--accent); }
+  .req.selected {
+    background: var(--panel2); box-shadow: inset 3px 0 0 var(--accent);
+    outline: 1px solid var(--accent); outline-offset: -1px;
+  }
   .req .row1 { display: flex; align-items: center; gap: 8px; }
   .req .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .req .snippet { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -297,6 +376,9 @@ function page() {
     <span class="url" id="endpoint-url"></span>
   </span>
   <button id="copy-endpoint" title="Copy webhook URL">Copy URL</button>
+  <select id="channel" title="Webhook channel"></select>
+  <button id="new-channel" title="Create a new webhook channel (gets its own URL)">+ Channel</button>
+  <button id="del-channel" class="danger" title="Delete this channel and its events" style="display:none">&#10005;</button>
   <span class="spacer"></span>
   <input type="search" id="search" placeholder="Filter events...">
   <label class="toggle"><input type="checkbox" id="auto" checked> live</label>
@@ -322,7 +404,9 @@ function page() {
 <div id="toasts"></div>
 
 <script>
-var state = { events: [], selectedId: null, q: "", auto: true, timer: null, tab: "body" };
+var savedChannel = "";
+try { savedChannel = localStorage.getItem("wi.channel") || ""; } catch (e) {}
+var state = { events: [], selectedId: null, q: "", auto: true, timer: null, tab: "body", channel: savedChannel };
 
 function $(id) { return document.getElementById(id); }
 
@@ -582,13 +666,14 @@ function copy(text) {
 
 function select(id) {
   state.selectedId = id;
+  try { localStorage.setItem("wi.sel:" + state.channel, id); } catch (e) {}
   renderList();
   renderDetail();
 }
 
 function load(keepSelection) {
   var prevFirst = state.events.length ? state.events[0].id : null;
-  return fetch("/api/events?limit=200")
+  return fetch("/api/events?limit=200" + (state.channel ? "&channel=" + encodeURIComponent(state.channel) : ""))
     .then(function (r) { return r.json(); })
     .then(function (data) {
       if (!data || data.error) {
@@ -596,10 +681,13 @@ function load(keepSelection) {
         return false;
       }
       state.events = data.events || [];
-      if (!keepSelection || (state.selectedId && !state.events.some(function (e) { return e.id === state.selectedId; }))) {
-        if (!state.selectedId || !state.events.some(function (e) { return e.id === state.selectedId; })) {
-          state.selectedId = state.events.length ? state.events[0].id : null;
-        }
+      var stillValid = state.selectedId && state.events.some(function (e) { return e.id === state.selectedId; });
+      if (!stillValid) {
+        // Restore last selection for this channel, else fall back to newest.
+        var saved = null;
+        try { saved = localStorage.getItem("wi.sel:" + state.channel); } catch (e2) {}
+        if (saved && state.events.some(function (e) { return e.id === saved; })) state.selectedId = saved;
+        else state.selectedId = state.events.length ? state.events[0].id : null;
       }
       // Skip DOM rebuild when nothing changed, so hover/clicks aren't disturbed.
       var sig = state.events.length + ":" + (state.events[0] ? state.events[0].id : "") +
@@ -626,9 +714,76 @@ function setAuto(on) {
 
 // ---------- wiring ----------
 
-$("endpoint-url").textContent = location.host + "/<any-path>";
+function updateEndpoint() {
+  var path = state.channel ? "/c/" + state.channel + "/<any-path>" : "/<any-path>";
+  $("endpoint-url").textContent = location.host + path;
+  $("del-channel").style.display = state.channel ? "" : "none";
+}
+
+function setChannel(id, reload) {
+  state.channel = id || "";
+  try { localStorage.setItem("wi.channel", state.channel); } catch (e) {}
+  state.selectedId = null;
+  state.lastSig = null;
+  updateEndpoint();
+  if (reload) load();
+}
+
+function loadChannels() {
+  return fetch("/api/channels")
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      var chans = (data && data.channels) || [];
+      if (state.channel && !chans.some(function (c) { return c.id === state.channel; })) {
+        state.channel = ""; // saved channel was deleted elsewhere
+        try { localStorage.setItem("wi.channel", ""); } catch (e) {}
+      }
+      $("channel").innerHTML = '<option value="">Default (root URLs)</option>' + chans.map(function (c) {
+        var label = c.name ? c.name + " — " + c.id : c.id;
+        return '<option value="' + esc(c.id) + '"' + (c.id === state.channel ? " selected" : "") + ">" + esc(label) + "</option>";
+      }).join("");
+      updateEndpoint();
+    })
+    .catch(function () {});
+}
+
+$("channel").addEventListener("change", function (e) { setChannel(e.target.value, true); });
+
+$("new-channel").addEventListener("click", function () {
+  var name = prompt("Name for the new channel (optional — e.g. \"Stripe\", \"Orbit\"):", "");
+  if (name === null) return; // cancelled
+  fetch("/api/channels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: name || "" })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      if (!data || !data.ok) { toast("Could not create channel", "error"); return; }
+      state.channel = data.channel.id;
+      try { localStorage.setItem("wi.channel", state.channel); } catch (e) {}
+      state.selectedId = null;
+      state.lastSig = null;
+      loadChannels().then(function () { load(); });
+      toast("Channel created — click Copy URL for its webhook URL", "success");
+    });
+});
+
+$("del-channel").addEventListener("click", function () {
+  if (!state.channel) return;
+  if (!confirm("Delete channel " + state.channel + " and ALL of its logged events?")) return;
+  fetch("/api/channels/" + encodeURIComponent(state.channel), { method: "DELETE" })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      if (!data || !data.ok) { toast("Delete failed", "error"); return; }
+      setChannel("", true);
+      loadChannels();
+      toast("Channel deleted", "success");
+    });
+});
+
 $("copy-endpoint").addEventListener("click", function () {
-  copy(location.origin + "/orbit/webhook");
+  copy(location.origin + (state.channel ? "/c/" + state.channel + "/webhook" : "/orbit/webhook"));
   toast("Webhook URL copied", "success");
 });
 $("search").addEventListener("input", function (e) {
@@ -640,8 +795,10 @@ $("refresh").addEventListener("click", function () {
   load(true).then(function (ok) { if (ok) toast("Refreshed", "success"); tickTimes(); });
 });
 $("clear").addEventListener("click", function () {
-  if (!confirm("Delete ALL logged requests?")) return;
-  fetch("/api/events", { method: "DELETE" }).then(function () { return load(); })
+  var where = state.channel ? "channel " + state.channel : "the default channel";
+  if (!confirm("Delete ALL logged requests in " + where + "?")) return;
+  var qs = state.channel ? "?channel=" + encodeURIComponent(state.channel) : "";
+  fetch("/api/events" + qs, { method: "DELETE" }).then(function () { return load(); })
     .then(function () { toast("All requests cleared", "success"); });
 });
 
@@ -665,6 +822,7 @@ document.addEventListener("keydown", function (ev) {
 });
 
 setInterval(tickTimes, 30000);
+loadChannels();
 load();
 setAuto(true);
 </script>

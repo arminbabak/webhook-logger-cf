@@ -7,6 +7,7 @@ POST/PUT/PATCH/DELETE is logged to Workers KV and shown live in a built-in inspe
 ## Features
 
 - **Catch-all ingest** — any method on any path is logged (GET/HEAD are ignored to keep browser noise out)
+- **Multi-tenant channels** — generate separate URLs (`/c/<channel-id>/...`) per webhook source, each with its own event list; the UI remembers your selected channel and selected event across visits
 - **Web UI at `/`** — live-updating request list, tabs for body / headers / query / overview / cURL,
   syntax-highlighted JSON, full-text filter, keyboard navigation (`j`/`k`/arrows, `Delete`),
   copy-as-cURL / copy-as-JSON
@@ -20,11 +21,23 @@ POST/PUT/PATCH/DELETE is logged to Workers KV and shown live in a built-in inspe
 | Method | Path              | Description                              |
 |--------|-------------------|------------------------------------------|
 | ANY    | `/<anything>`     | Log the request (POST/PUT/PATCH/DELETE)  |
+| ANY    | `/c/<id>/<anything>` | Log into a specific channel           |
 | GET    | `/`               | Inspector web UI                         |
-| GET    | `/api/events`     | List events, newest first (`?limit=`, `?q=`) |
+| GET    | `/api/events`     | List events, newest first (`?limit=`, `?q=`, `?channel=`) |
 | GET    | `/api/events/:id` | Fetch a single event                     |
 | DELETE | `/api/events/:id` | Delete a single event                    |
-| DELETE | `/api/events`     | Delete all events                        |
+| DELETE | `/api/events`     | Delete all events (`?channel=` to scope) |
+| GET    | `/api/channels`   | List channels                            |
+| POST   | `/api/channels`   | Create a channel (`{"name": "..."}`)     |
+| DELETE | `/api/channels/:id` | Delete a channel and its events        |
+
+### Channels
+
+Root URLs (`POST /anything`) log into the **Default** channel. For separate
+webhook sources, create a channel in the UI (**+ Channel**) or via the API —
+each gets its own URL like `https://<worker>/c/k7x2m9qa/webhook`, and the
+inspector's channel dropdown filters events per channel. The selected channel
+and selected event are remembered per browser (localStorage).
 
 ## Deploy
 
