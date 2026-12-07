@@ -344,7 +344,10 @@ function page() {
   .req .snippet { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .req time { color: var(--muted); font-size: 11px; white-space: nowrap; }
   .req.unread .path { font-weight: bold; }
-  .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--post); flex: none; }
+  .req.unread { background: #3fb9501c; }
+  .req.unread:hover { background: var(--panel2); }
+  .req.unread .snippet { color: var(--text); }
+  .unread-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--post); box-shadow: 0 0 6px #3fb95099; flex: none; }
   .badge {
     font-weight: bold; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap;
   }
