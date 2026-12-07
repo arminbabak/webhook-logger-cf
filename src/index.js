@@ -432,6 +432,7 @@ function page() {
   <input type="search" id="search" placeholder="Filter events...">
   <label class="toggle"><input type="checkbox" id="auto" checked> live</label>
   <button id="refresh" title="Check for new events now">&#8635; Refresh</button>
+  <button id="mark-read" title="Mark all visible events as read">&#10003; Read all</button>
   <button id="clear" class="danger">Clear all</button>
 </header>
 
@@ -884,6 +885,13 @@ $("refresh").addEventListener("click", function () {
     tickTimes();
   });
 });
+$("mark-read").addEventListener("click", function () {
+  state.events.forEach(function (e) { state.read[e.id] = 1; });
+  saveRead();
+  renderList();
+  toast("All marked as read", "success");
+});
+
 $("clear").addEventListener("click", function () {
   var where = state.channel && state.channel !== "default" ? "channel " + state.channel : "the default channel";
   if (!confirm("Delete ALL logged requests in " + where + "?")) return;
