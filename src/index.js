@@ -343,6 +343,8 @@ function page() {
   .req .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .req .snippet { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .req time { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .req.unread .path { font-weight: bold; }
+  .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--post); flex: none; }
   .badge {
     font-weight: bold; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap;
   }
@@ -450,7 +452,21 @@ function page() {
 <script>
 var savedChannel = "default";
 try { savedChannel = localStorage.getItem("wi.channel") || "default"; } catch (e) {}
-var state = { events: [], selectedId: null, q: "", auto: true, timer: null, tab: "body", channel: savedChannel };
+var state = { events: [], selectedId: null, q: "", auto: true, timer: null, tab: "body", channel: savedChannel, read: {} };
+try { state.read = JSON.parse(localStorage.getItem("wi.read:" + state.channel) || "{}") || {}; } catch (e) { state.read = {}; }
+
+function loadRead() {
+  try { return JSON.parse(localStorage.getItem("wi.read:" + state.channel) || "{}") || {}; } catch (e) { return {}; }
+}
+
+function saveRead() {
+  // Keep only ids still visible (plus the selected one) so storage stays bounded.
+  var keep = {};
+  state.events.forEach(function (e) { if (state.read[e.id]) keep[e.id] = 1; });
+  if (state.selectedId) keep[state.selectedId] = 1;
+  state.read = keep;
+  try { localStorage.setItem("wi.read:" + state.channel, JSON.stringify(keep)); } catch (e) {}
+}
 
 function $(id) { return document.getElementById(id); }
 
@@ -544,7 +560,9 @@ function filtered() {
 
 function renderList() {
   var evs = filtered();
+  var unreadCount = evs.filter(function (e) { return !state.read[e.id]; }).length;
   $("list-count").textContent = evs.length + " request" + (evs.length === 1 ? "" : "s") +
+    (unreadCount ? " · " + unreadCount + " unread" : "") +
     (state.q ? " (filtered from " + state.events.length + ")" : "");
   if (!evs.length) {
     $("list").innerHTML = '<div class="list-empty">' +
@@ -553,10 +571,12 @@ function renderList() {
   }
   $("list").innerHTML = evs.map(function (e) {
     var sel = e.id === state.selectedId ? " selected" : "";
-    return '<div class="req' + sel + '" data-id="' + esc(e.id) + '">' +
+    var unread = state.read[e.id] ? "" : " unread";
+    return '<div class="req' + sel + unread + '" data-id="' + esc(e.id) + '">' +
       '<div class="row1">' +
         '<span class="badge ' + methodClass(e.method) + '">' + esc(e.method) + '</span>' +
         '<span class="path">' + esc(e.path) + (e.query ? "?" + esc(e.query) : "") + '</span>' +
+        (unread ? '<span class="unread-dot" title="new"></span>' : "") +
         '<time data-ts="' + esc(e.ts) + '">' + relTime(e.ts) + '</time>' +
       '</div>' +
       '<div class="snippet">' + esc(snippet(e)) + '</div>' +
@@ -711,6 +731,7 @@ function copy(text) {
 function select(id) {
   state.selectedId = id;
   try { localStorage.setItem("wi.sel:" + state.channel, id); } catch (e) {}
+  if (!state.read[id]) { state.read[id] = 1; saveRead(); } // viewing marks it read
   renderList();
   renderDetail();
 }
@@ -786,6 +807,7 @@ function setChannel(id, reload) {
   try { localStorage.setItem("wi.channel", state.channel); } catch (e) {}
   state.selectedId = null;
   state.lastSig = null;
+  state.read = loadRead();
   updateEndpoint();
   if (reload) load();
 }
