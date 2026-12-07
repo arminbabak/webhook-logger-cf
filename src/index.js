@@ -715,9 +715,25 @@ function select(id) {
   renderDetail();
 }
 
+// Fetch with a hard timeout and one retry — the network route to this worker
+// can stall connections, and a hung fetch would make Refresh look dead.
+function fetchWithRetry(url, opts, tries) {
+  tries = tries || 2;
+  var attempt = new Promise(function (resolve, reject) {
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 10000);
+    fetch(url, Object.assign({ cache: "no-store", signal: ctrl.signal }, opts || {}))
+      .then(function (r) { clearTimeout(timer); resolve(r); })
+      .catch(function (e) { clearTimeout(timer); reject(e); });
+  });
+  return attempt.catch(function (e) {
+    return tries > 1 ? fetchWithRetry(url, opts, tries - 1) : Promise.reject(e);
+  });
+}
+
 function load(keepSelection) {
   var prevFirst = state.events.length ? state.events[0].id : null;
-  return fetch("/api/events?limit=200&channel=" + encodeURIComponent(state.channel || "default"))
+  return fetchWithRetry("/api/events?limit=200&channel=" + encodeURIComponent(state.channel || "default"))
     .then(function (r) { return r.json(); })
     .then(function (data) {
       if (!data || data.error) {
@@ -736,7 +752,7 @@ function load(keepSelection) {
       // Skip DOM rebuild when nothing changed, so hover/clicks aren't disturbed.
       var sig = state.events.length + ":" + (state.events[0] ? state.events[0].id : "") +
         ":" + (state.selectedId || "") + ":" + state.q;
-      if (sig === state.lastSig) { tickTimes(); return; }
+      if (sig === state.lastSig) { tickTimes(); return true; }
       state.lastSig = sig;
       renderList();
       renderDetail();
@@ -775,7 +791,7 @@ function setChannel(id, reload) {
 }
 
 function loadChannels() {
-  return fetch("/api/channels")
+  return fetchWithRetry("/api/channels")
     .then(function (r) { return r.json(); })
     .then(function (data) {
       var chans = (data && data.channels) || [];
@@ -838,7 +854,10 @@ $("search").addEventListener("input", function (e) {
 });
 $("auto").addEventListener("change", function (e) { setAuto(e.target.checked); });
 $("refresh").addEventListener("click", function () {
-  load(true).then(function (ok) { if (ok) toast("Refreshed", "success"); tickTimes(); });
+  load(true).then(function (ok) {
+    toast(ok ? "Refreshed" : "Refresh failed — network trouble, try again", ok ? "success" : "error");
+    tickTimes();
+  });
 });
 $("clear").addEventListener("click", function () {
   var where = state.channel && state.channel !== "default" ? "channel " + state.channel : "the default channel";
